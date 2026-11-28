@@ -88,7 +88,7 @@ for name in sys.argv[1:-1]:
 PY
 cp "$PROJECT_DIR/Assets/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 cp "$PROJECT_DIR/Assets/AppIcon.png" "$APP/Contents/Resources/AppIcon.png"
-[[ ! -f "$PROJECT_DIR/使用说明.txt" ]] || cp "$PROJECT_DIR/使用说明.txt" "$APP/Contents/Resources/使用说明.txt"
+cp "$PROJECT_DIR/README.md" "$APP/Contents/Resources/使用说明.txt"
 ditto "$PROJECT_DIR/Docs" "$APP/Contents/Resources/Docs"
 python3 "$PROJECT_DIR/Scripts/make_plist.py" "$APP/Contents/Info.plist" "$APP_VERSION" "$BUILD_NUMBER"
 python3 "$PROJECT_DIR/Scripts/make_plist.py" "$EXT/Contents/Info.plist" "$APP_VERSION" "$BUILD_NUMBER" --extension
@@ -135,7 +135,7 @@ fi
 mkdir -p "$STAGING/disk" "$PROJECT_DIR/Release"
 ditto "$APP" "$STAGING/disk/搞操作.app"
 ln -s /Applications "$STAGING/disk/Applications"
-[[ ! -f "$PROJECT_DIR/使用说明.txt" ]] || cp "$PROJECT_DIR/使用说明.txt" "$STAGING/disk/使用说明.txt"
+cp "$PROJECT_DIR/README.md" "$STAGING/disk/使用说明.txt"
 hdiutil create -quiet -volname "搞操作 V$APP_VERSION" -srcfolder "$STAGING/disk" -format UDZO "$STAGING/GaoCaoZuo-$APP_VERSION.dmg"
 hdiutil verify -quiet "$STAGING/GaoCaoZuo-$APP_VERSION.dmg"
 mv "$STAGING/GaoCaoZuo-$APP_VERSION.dmg" "$PROJECT_DIR/Release/GaoCaoZuo-$APP_VERSION.dmg"
