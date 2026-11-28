@@ -219,10 +219,19 @@ try {
         $review = (Post 'api/activate' @{package=$package}).result.review
         if ($review.status -ne 'pending' -or $review.requestID -ne $requestID -or $review.autoReturn.status -ne 'ready' -or
             (Test-Path -LiteralPath $autoResult)) { throw 'Installed OCR review did not defer auto-return pending approval.' }
+        $jobFolder = Join-Path (Join-Path $dataDir 'OcrProvider') $requestID
+        $stagedInputs = @(Get-ChildItem -LiteralPath $jobFolder -Filter 'input-*' -File)
+        if ($stagedInputs.Count -ne 1 -or (Get-FileHash -LiteralPath $stagedInputs[0].FullName -Algorithm SHA256).Hash -ne $sha) {
+            throw 'Installed OCR did not stage a verified copy before approval.'
+        }
         $approval = Post 'api/ocr-provider/approve' @{requestID=$requestID;confirm=$true}
         $approved = $approval.result
         if ($approved.status -ne 'completed' -or $approved.autoReturn.status -ne 'published') { throw 'Installed OCR did not return the synthetic result.' }
         if ($approval.state.incomingOCRRequest.status -ne 'completed') { throw 'Installed workbench retained a stale incoming OCR review.' }
+        if (Test-Path -LiteralPath $stagedInputs[0].FullName) { throw 'Installed OCR retained the completed input copy.' }
+        if ((Get-FileHash -LiteralPath $png -Algorithm SHA256).Hash -ne $sha -or !(Test-Path -LiteralPath (Join-Path $jobFolder 'journal.json'))) {
+            throw 'Installed OCR cleanup modified the caller input or removed the request journal.'
+        }
         $autoManifestPath = Join-Path $autoResult 'manifest.json'
         $autoHash = (Get-FileHash -LiteralPath $autoManifestPath -Algorithm SHA256).Hash
         $autoManifest = Get-Content -LiteralPath $autoManifestPath -Raw | ConvertFrom-Json
@@ -242,7 +251,7 @@ try {
         $txt = $response.items | Where-Object uti -eq 'public.utf8-plain-text' | Select-Object -First 1
         $recognized = Get-Content -LiteralPath (Join-Path (Join-Path $result 'payload') $txt.relativePath) -Raw
         if (($recognized -replace '\s','') -notmatch '1234567890') { throw 'Installed OCR response omitted synthetic digits.' }
-        $ocrCheck = 'packaged offline OCR approval, bound automatic return, idempotent retry and manual export'
+        $ocrCheck = 'packaged offline OCR approval, bound automatic return, verified staged input disposal, idempotent retry and manual export'
     }
     Post 'api/shutdown' @{} | Out-Null
     if (!$server.WaitForExit(25000) -or $server.ExitCode -ne 0) { throw 'Installed CLI failed to shut down cleanly.' }

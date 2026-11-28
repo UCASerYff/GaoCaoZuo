@@ -20,6 +20,7 @@ struct ScreenshotGaoProcessedRequest: Codable, Equatable, Identifiable {
     var ocrReturnBinding: ScreenshotOCRReturnBinding? = nil
     var resultManifestSHA256: String? = nil
     var automaticReturn: ScreenshotOCRReturnStatus? = nil
+    var ocrStage: ScreenshotGaoOCRStage? = nil
     var id: String { requestID }
 }
 
@@ -30,7 +31,7 @@ enum ScreenshotGaoRequestReceipt {
 }
 
 /// Records are append/update metadata only. Invalid or newer files disable processing instead of erasing history.
-final class ScreenshotGaoProcessedRequestStore {
+final class ScreenshotGaoProcessedRequestStore: @unchecked Sendable {
     private struct Envelope: Codable { var schemaVersion: Int; var records: [ScreenshotGaoProcessedRequest] }
     private let directory: ScreenshotGaoFixedFD
     private let lock = NSLock()
@@ -73,7 +74,7 @@ final class ScreenshotGaoProcessedRequestStore {
             return .duplicate(existing)
         }
         guard records.count < 100_000 else { throw ScreenshotGaoActionContract.reject("recordLimit","交接历史已达上限，请保留记录后处理。") }
-        let record = ScreenshotGaoProcessedRequest(requestID:m.requestID,manifestSHA256:package.manifestSHA256,action:m.action,sourceBundleID:m.sourceBundleID,kind:m.kind,receivedAt:ScreenshotGaoActionContract.timestamp(now),updatedAt:ScreenshotGaoActionContract.timestamp(now),phase:.received,ocrReturnBinding:ScreenshotOCRReturnBinding(package))
+        let record = ScreenshotGaoProcessedRequest(requestID:m.requestID,manifestSHA256:package.manifestSHA256,action:m.action,sourceBundleID:m.sourceBundleID,kind:m.kind,receivedAt:ScreenshotGaoActionContract.timestamp(now),updatedAt:ScreenshotGaoActionContract.timestamp(now),phase:.received,ocrReturnBinding:ScreenshotOCRReturnBinding(package),ocrStage:package.ocrStageLease?.stage)
         var next = records; next[canonicalID] = record
         try persist(next); records = next
         return .new(record)
@@ -113,7 +114,69 @@ final class ScreenshotGaoProcessedRequestStore {
         try persist(next); records = next
     }
 
+    /// Only the exact stage pinned to new durable intake is eligible. The request id,
+    /// manifest digest, result package, and return status remain in the ledger.
+    func reclaimOCRStages(now: Date = Date(), beforeCommit: (() throws -> Void)? = nil) -> Date? {
+        lock.lock()
+        let stages = records.filter { $0.value.ocrStage != nil }
+        let expected = persistedDigest
+        lock.unlock()
+        guard !stages.isEmpty, let expected,
+              (try? currentDigest()) == expected else { return nil }
+
+        var nextExpiry: Date?
+        for (identifier, record) in stages {
+            guard !Task.isCancelled, let stage = record.ocrStage, let expiry = stage.expiry else { continue }
+            switch record.phase {
+            case .executing, .partial, .failed, .unsupported:
+                // Interrupted or unsuccessful work can still need its input for recovery.
+                continue
+            case .received, .approved:
+                if now < expiry {
+                    nextExpiry = min(nextExpiry ?? expiry, expiry)
+                    continue
+                }
+            case .completed, .cancelled:
+                break
+            }
+            _ = try? ScreenshotGaoOCRStageCleanup.reclaim(record: record, in: directory, now: now) { remove in
+                try beforeCommit?()
+                return try authorizeOCRStageRemoval(identifier, expected: record, now: now, remove: remove)
+            }
+        }
+        return nextExpiry
+    }
+
+    private func authorizeOCRStageRemoval(_ identifier: String, expected: ScreenshotGaoProcessedRequest, now: Date,
+                                         remove: () throws -> Bool) throws -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard var current = records[identifier], current == expected else { return false }
+        let writer = try lockWriter()
+        defer { _ = flock(writer.value, LOCK_UN) }
+        guard try currentDigest() == persistedDigest else { return false }
+        if [.received, .approved].contains(current.phase) {
+            guard let expiry = current.ocrStage?.expiry, now >= expiry else { return false }
+            current.phase = .cancelled
+            current.errorCode = "expired"
+            current.updatedAt = ScreenshotGaoActionContract.timestamp(now)
+            var next = records; next[identifier] = current
+            // While the stage lease is held, publish terminal history before any unlink.
+            try persistWithWriter(next); records = next
+        }
+        guard try remove() else { return false }
+        var next = records
+        next[identifier]?.ocrStage = nil
+        // The stage identity makes the last metadata update safe to retry after a crash.
+        try persistWithWriter(next); records = next
+        return true
+    }
+
     private static func isValidOCRRecord(_ record: ScreenshotGaoProcessedRequest) -> Bool {
+        if let stage = record.ocrStage {
+            guard stage.expiry != nil, record.kind == "request", record.action == ScreenshotOCRReturnBinding.action,
+                  record.ocrReturnBinding == nil || (record.ocrReturnBinding?.createdAt == stage.createdAt &&
+                    record.ocrReturnBinding?.expiresAt == stage.expiresAt) else { return false }
+        }
         if let binding = record.ocrReturnBinding {
             guard binding.isValid, binding.requestID == record.requestID, binding.requestManifestSHA256 == record.manifestSHA256,
                   binding.sourceBundleID == record.sourceBundleID, record.action == ScreenshotOCRReturnBinding.action,
@@ -125,14 +188,34 @@ final class ScreenshotGaoProcessedRequestStore {
         }
         return record.automaticReturn == nil || record.resultManifestSHA256 != nil
     }
-    private func persist(_ indexed: [String:ScreenshotGaoProcessedRequest]) throws {
+    private func currentDigest() throws -> String? {
         let currentFD = openat(directory.value,"ProcessedRequests.json",O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if currentFD >= 0 {
             let current = try ScreenshotGaoPrivateIO.read(ScreenshotGaoFixedFD(currentFD),maximum:16_777_216)
-            guard persistedDigest == ScreenshotFileSafety.digest(current) else { throw ScreenshotGaoActionContract.reject("recordConflict","交接历史已被其他窗口或程序修改，请重新打开后处理。") }
-        } else {
-            guard errno == ENOENT, persistedDigest == nil else { throw ScreenshotGaoActionContract.reject("recordConflict","交接历史已变化或无法读取，未覆盖旧记录。") }
+            return ScreenshotFileSafety.digest(current)
         }
+        guard errno == ENOENT else { throw ScreenshotGaoActionContract.reject("recordConflict","交接历史已变化或无法读取，未覆盖旧记录。") }
+        return nil
+    }
+
+    private func lockWriter() throws -> ScreenshotGaoFixedFD {
+        let writer = try ScreenshotGaoFixedFD(openat(directory.value, ".ProcessedRequests.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode_t(0o600)))
+        let status = try writer.statValue()
+        try ScreenshotGaoPrivateIO.checkRegular(status)
+        guard status.st_mode & 0o077 == 0, flock(writer.value, LOCK_EX | LOCK_NB) == 0 else {
+            throw ScreenshotGaoActionContract.reject("recordConflict", "交接历史正在由其他窗口或程序修改，未覆盖旧记录。")
+        }
+        return writer
+    }
+
+    private func persist(_ indexed: [String:ScreenshotGaoProcessedRequest]) throws {
+        let writer = try lockWriter()
+        defer { _ = flock(writer.value, LOCK_UN) }
+        try persistWithWriter(indexed)
+    }
+
+    private func persistWithWriter(_ indexed: [String:ScreenshotGaoProcessedRequest]) throws {
+        guard try currentDigest() == persistedDigest else { throw ScreenshotGaoActionContract.reject("recordConflict","交接历史已被其他窗口或程序修改，请重新打开后处理。") }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted,.sortedKeys,.withoutEscapingSlashes]
         let data = try encoder.encode(Envelope(schemaVersion:1,records:indexed.values.sorted {$0.requestID < $1.requestID}))
         guard data.count <= 16_777_216 else { throw ScreenshotGaoActionContract.reject("recordLimit","交接历史超过安全大小，已停止修改。") }

@@ -92,6 +92,7 @@ struct ScreenshotGaoValidatedPackage {
     var manifestSHA256: String
     var stagingURL: URL
     var stagedItems: [ScreenshotGaoStagedItem]
+    var ocrStageLease: ScreenshotGaoOCRStageLease? = nil
 }
 
 struct ScreenshotGaoOutgoingFile {

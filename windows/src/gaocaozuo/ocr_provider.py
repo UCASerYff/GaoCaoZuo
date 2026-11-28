@@ -12,7 +12,7 @@ import secrets
 import stat
 import tempfile
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from gaocaozuo.screenshot import MAX_INPUT_BYTES, write_new
 from gaocaozuo.version import BUNDLE_ID, MARKETING_VERSION
 
 if os.name == "nt":
-    from gaocaozuo.ocr_provider_win import _open_windows_file, _windows_file_snapshot
+    from gaocaozuo.ocr_provider_win import _delete_open_windows_file, _open_windows_file, _windows_file_snapshot, _windows_reservation
 
 MAX_MANIFEST_BYTES = 1_048_576
 MAX_RETURN_TICKET_BYTES = 4096
@@ -40,6 +40,8 @@ TYPES = PNG_TYPES | {
 PDF_TYPES = {"com.adobe.pdf", "application/pdf"}
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 BUNDLE = re.compile(r"[A-Za-z0-9.-]{1,255}\Z", re.ASCII)
+REQUEST_DIR = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
+RELEASABLE_JOB_STATES = {"completed", "cancelled"}
 
 
 def capabilities() -> dict:
@@ -71,9 +73,16 @@ def _date(value):
         raise AppError("交接请求时间无效。", "expired") from exc
 
 
-def _fresh(manifest, now):
+def _request_window(manifest):
     created, expires = (_date(manifest.get(key)) for key in ("createdAt", "expiresAt"))
-    if not created <= now < expires or not 0 < (expires - created).total_seconds() <= 120:
+    if not timedelta(0) < expires - created <= timedelta(seconds=120):
+        raise AppError("交接请求已过期或时间无效，请让来源应用重新发送。", "expired")
+    return created, expires
+
+
+def _fresh(manifest, now):
+    created, expires = _request_window(manifest)
+    if not created <= now < expires:
         raise AppError("交接请求已过期或时间无效，请让来源应用重新发送。", "expired")
 
 
@@ -113,10 +122,10 @@ def _file_snapshot(source, path):
     return _stat_snapshot(os.fstat(source.fileno()))
 
 
-def _check_current_path(path, expected):
+def _check_current_path(path, expected, *, replaceable=False):
     try:
         if os.name == "nt":
-            with _open_windows_file(path) as source:
+            with (_open_windows_file(path, replaceable=True) if replaceable else _open_windows_file(path)) as source:
                 current = _windows_file_snapshot(source, path)
         else:
             current = _stat_snapshot(_regular(path))
@@ -126,10 +135,11 @@ def _check_current_path(path, expected):
         raise AppError("交接文件位置在校验时发生变化。", "changed")
 
 
-def _read(path: Path, maximum: int, destination: Path | None = None, *, collect=True, sync=False) -> tuple[bytes | None, int, str]:
+def _read(path: Path, maximum: int, destination: Path | None = None, *, collect=True, sync=False,
+          replaceable=False) -> tuple[bytes | None, int, str]:
     if os.name == "nt":
         path_snapshot = None
-        source = _open_windows_file(path)
+        source = _open_windows_file(path, replaceable=True) if replaceable else _open_windows_file(path)
     else:
         path_snapshot = _stat_snapshot(_regular(path))
         source = path.open("rb")
@@ -162,7 +172,7 @@ def _read(path: Path, maximum: int, destination: Path | None = None, *, collect=
                 output_stream.close()
         if size != count or first != _file_snapshot(input_stream, path):
             raise AppError("交接文件在读取时发生变化。", "changed")
-        _check_current_path(path, first)
+        _check_current_path(path, first, replaceable=replaceable)
     return bytes(data) if data is not None else None, count, digest.hexdigest()
 
 
@@ -222,6 +232,27 @@ def _manifest(path, now):
     return manifest, identifier, digest, formats, total
 
 
+@contextmanager
+def _reserve(folder, name):
+    marker = folder / name
+    with ExitStack() as held:
+        try:
+            if os.name == "nt":
+                held.enter_context(pinned_path(folder, writable_parent=True))
+                held.enter_context(_windows_reservation(marker))
+            else:
+                _regular(folder, directory=True)
+                marker.touch(exist_ok=False)
+                held.callback(marker.unlink, missing_ok=True)
+        except FileExistsError as exc:
+            raise AppError("OCR 交接正在处理，请稍后重试。", "busy") from exc
+        except FileNotFoundError as exc:
+            raise AppError("找不到这份 OCR 交接请求。", "missing") from exc
+        except OSError as exc:
+            raise AppError("无法保留本次交接执行状态。", "rejected") from exc
+        yield
+
+
 class OcrProvider:
     def __init__(self, directory: Path, clock=None, session_factory=OcrSession, *, return_root: Path | None = None):
         self.root = Path(directory).resolve() / "OcrProvider"
@@ -236,61 +267,66 @@ class OcrProvider:
             source = source.parent.resolve(strict=True) / source.name
             manifest, identifier, digest, formats, total = _manifest(source, self.clock())
             destination = self.root / identifier
-            if destination.exists():
-                record = self._record(destination)
-                if record["manifestSHA256"] != digest:
-                    raise AppError("相同编号的 OCR 请求含不同的清单。", "conflict")
-                return self._summary(record)
-            self._check_budget(total)
-            payload = source / "payload"
-            _regular(payload, directory=True)
             self.root.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".incoming-", dir=self.root) as work:
-                staged = Path(work) / "job"
-                staged.mkdir()
-                for index, item in enumerate(manifest["items"]):
-                    components = _parts(item["relativePath"])
-                    original = payload
-                    for component in components[:-1]:
-                        original /= component
-                        _regular(original, directory=True)
-                    target = self._input_path(staged, index, item["uti"])
-                    _, size, item_digest = _read(original / components[-1], item["byteCount"], target)
-                    if size != item["byteCount"] or item_digest != item["sha256"]:
-                        raise AppError("交接附件大小或摘要不匹配。", "changed")
+            with _reserve(self.root, ".admission.lock"):
+                if destination.exists():
+                    record = self._record(destination)
+                    if record["manifestSHA256"] != digest:
+                        raise AppError("相同编号的 OCR 请求含不同的清单。", "conflict")
+                    return self._summary(record)
+                self._check_budget(total)
                 record = {"schemaVersion": 1, "internalID": identifier, "manifest": manifest, "manifestSHA256": digest,
                           "formats": formats, "status": "pending", "inputBytes": total}
-                self._write_record(staged, record)
-                staged.rename(destination)
+                self._stage(source / "payload", destination, record)
             return self._summary(record)
         except OSError as exc:
             raise AppError("无法读取或暂存交接包。", "rejected") from exc
+
+    def _stage(self, payload, destination, record):
+        _regular(payload, directory=True)
+        with tempfile.TemporaryDirectory(prefix=".incoming-", dir=self.root) as work:
+            staged = Path(work) / "job"
+            staged.mkdir()
+            for index, item in enumerate(record["manifest"]["items"]):
+                components = _parts(item["relativePath"])
+                original = payload
+                for component in components[:-1]:
+                    original /= component
+                    _regular(original, directory=True)
+                target = self._input_path(staged, index, item["uti"])
+                _, size, item_digest = _read(original / components[-1], item["byteCount"], target, sync=True)
+                if size != item["byteCount"] or item_digest != item["sha256"]:
+                    raise AppError("交接附件大小或摘要不匹配。", "changed")
+            self._write_record(staged, record)
+            staged.rename(destination)
 
     def approve(self, request_id, confirm) -> dict:
         if confirm is not True:
             raise AppError("请在复核来源与附件后确认识别。", "unauthorized")
         folder = self.root / _request_uuid(request_id)
-        record = self._record(folder)
-        if record["status"] != "pending":
-            return self._summary(record)
-        reservation = folder / "approval.lock"
-        try:
-            with reservation.open("xb"):
-                pass
-        except FileExistsError:
-            return {**self._summary(self._record(folder)), "status": "interrupted"}
-        except OSError as exc:
-            raise AppError("无法保留本次交接执行状态。", "rejected") from exc
-        try:
-            return self._approve_reserved(folder)
-        finally:
-            reservation.unlink(missing_ok=True)
+        with _reserve(folder, "approval.lock"):
+            record = self._refresh_reserved(folder)
+            if record["status"] != "pending":
+                return self._summary(record)
+            return self._approve_reserved(folder, record)
 
-    def _approve_reserved(self, folder) -> dict:
-        record = self._record(folder)
-        manifest = record["manifest"]
-        if record["status"] != "pending":
+    def cancel(self, request_id, confirm) -> dict:
+        if confirm is not True:
+            raise AppError("请确认拒绝这份 OCR 交接。", "unauthorized")
+        folder = self.root / _request_uuid(request_id)
+        with _reserve(folder, "approval.lock"):
+            record = self._refresh_reserved(folder)
+            if record["status"] == "pending":
+                self._cancel_reserved(folder, record, "userCancelled")
             return self._summary(record)
+
+    def _cancel_reserved(self, folder, record, reason):
+        record.update(status="cancelled", errorCode=reason)
+        self._write_record(folder, record)
+        self._release_inputs(folder, record)
+
+    def _approve_reserved(self, folder, record) -> dict:
+        manifest = record["manifest"]
         _fresh(manifest, self.clock())
         staged, names = [], []
         for index, item in enumerate(manifest["items"]):
@@ -318,7 +354,9 @@ class OcrProvider:
             record["provenance"] = {"engine": ENGINE, "networkUsed": False, "sources": [], "outputs": [],
                                     "exportFailures": [exc.message if isinstance(exc, AppError) else "结果暂存失败。"]}
         self._write_record(folder, record)
-        return self._try_return(folder, record)
+        summary = self._try_return(folder, record)
+        self._release_inputs(folder, record)
+        return summary
 
     @staticmethod
     def _supports_return(record):
@@ -326,7 +364,7 @@ class OcrProvider:
         identifier = record["internalID"]
         digest = record.get("manifestSHA256")
         return (manifest["sourceBundleID"] in RETURN_SOURCES and manifest["requestID"] == identifier
-                and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", identifier)
+                and REQUEST_DIR.fullmatch(identifier)
                 and isinstance(digest, str) and SHA.fullmatch(digest))
 
     @contextmanager
@@ -366,7 +404,8 @@ class OcrProvider:
 
     def return_result(self, request_id) -> dict:
         folder = self.root / _request_uuid(request_id)
-        return self._try_return(folder, self._record(folder))
+        with _reserve(folder, "approval.lock"):
+            return self._try_return(folder, self._refresh_reserved(folder))
 
     def _try_return(self, folder, record):
         if record["status"] != "completed" or not record.get("result") or not self._supports_return(record):
@@ -385,6 +424,8 @@ class OcrProvider:
                 self._publish_return(folder, directory, destination, result, blob, recheck)
             status = "published"
         except AppError as exc:
+            if exc.code == "expired" and record.get("returnStatus") == "published":
+                return self._summary(record)
             status = "expired" if exc.code == "expired" else "unavailable"
         except (OSError, ValueError):
             status = "unavailable"
@@ -488,23 +529,137 @@ class OcrProvider:
             write_new(manifest, blob)
 
     def _verify_result_item(self, source, item, target=None, *, sync=False):
-        basename = item["relativePath"]
-        if len(_parts(basename)) != 1:
-            raise AppError("保留结果中的附件路径无效。", "unsafe")
-        _, count, digest = self._check_item(source / basename, item, target / basename if target else None, sync=sync)
+        path = self._result_item_path(source, item)
+        _, count, digest = self._check_item(path, item, target / path.name if target else None, sync=sync)
         if count != item["byteCount"] or digest != item["sha256"]:
             raise AppError("待导出的附件摘要不匹配。", "changed")
 
+    @staticmethod
+    def _result_item_path(source, item):
+        basename = item["relativePath"]
+        if len(_parts(basename)) != 1:
+            raise AppError("保留结果中的附件路径无效。", "unsafe")
+        return source / basename
+
     def jobs(self) -> list[dict]:
         jobs = []
-        for folder in self.root.glob("[0-9a-f]*"):
-            if not folder.is_dir():
-                continue
+        for folder in self._job_folders():
             try:
-                jobs.append(self._summary(self._record(folder)))
+                jobs.append(self._summary(self._refresh_job(folder)))
             except AppError:
                 continue
         return sorted(jobs, key=lambda job: job["createdAt"], reverse=True)
+
+    def _job_folders(self):
+        return (folder for folder in self.root.glob("[0-9a-f]*") if REQUEST_DIR.fullmatch(folder.name))
+
+    def _refresh_job(self, folder):
+        try:
+            with _reserve(folder, "approval.lock"):
+                return self._refresh_reserved(folder)
+        except AppError as exc:
+            if exc.code != "busy":
+                raise
+            return self._record(folder)
+
+    def _refresh_reserved(self, folder):
+        record = self._record(folder)
+        if record["status"] == "pending" and self.clock() >= _request_window(record["manifest"])[1]:
+            self._cancel_reserved(folder, record, "expired")
+        else:
+            self._release_inputs(folder, record)
+        return record
+
+    def _release_inputs(self, folder, record):
+        if os.name != "nt" or record["status"] not in RELEASABLE_JOB_STATES:
+            return
+        # Callers hold the request reservation and have committed the terminal state.
+        # No output, journal, transport slot or caller path is part of the input release.
+        try:
+            manifest = record["manifest"]
+            items = manifest["items"]
+            if (manifest["kind"] != "request" or manifest["action"] != "ocr.files" or manifest["targetBundleID"] != BUNDLE_ID
+                    or _request_uuid(manifest["requestID"]) != folder.name or not SHA.fullmatch(record["manifestSHA256"])
+                    or not isinstance(items, list) or not 1 <= len(items) <= MAX_PAGES
+                    or any(item["uti"] not in TYPES or type(item["byteCount"]) is not int
+                           or not 0 <= item["byteCount"] <= MAX_INPUT_BYTES or not SHA.fullmatch(item["sha256"]) for item in items)
+                    or sum(item["byteCount"] for item in items) != record["inputBytes"]):
+                return
+            released = self._released_indexes(record, len(items))
+            if len(released) == len(items):
+                return
+            with ExitStack() as held:
+                outputs = folder / "outputs"
+                results = record.get("result", [])
+                if record["status"] == "completed":
+                    if not results or record.get("errorCode") is not None or record.get("provenance", {}).get("exportFailures"):
+                        return
+                    held.enter_context(pinned_path(outputs))
+                    for item in results:
+                        path = self._result_item_path(outputs, item)
+                        source = held.enter_context(_open_windows_file(path))
+                        self._verify_retained_file(source, path, item)
+                elif results or os.path.lexists(outputs):
+                    return
+                reconciled = self._reconcile_input_release(folder, items, released)
+            if reconciled != released:
+                checkpoint = sorted(reconciled)
+                self._write_record(folder, {**record, "releasedInputIndexes": checkpoint})
+                record["releasedInputIndexes"] = checkpoint
+        except (AppError, OSError, KeyError, TypeError, ValueError):
+            # Keep the journal and quota charge when a file cannot be proven safe.
+            # The same fixed input names can be rechecked on the next visit.
+            return
+
+    def _reconcile_input_release(self, folder, items, released):
+        reconciled = released.copy()
+        for index, item in enumerate(items):
+            if index not in released:
+                try:
+                    self._release_input(self._input_path(folder, index, item["uti"]), item)
+                except (AppError, OSError):
+                    continue
+                reconciled.add(index)
+        return reconciled
+
+    @classmethod
+    def _release_input(cls, path, item):
+        try:
+            source = _open_windows_file(path, delete=True)
+        except FileNotFoundError:
+            return
+        with source:
+            cls._verify_retained_file(source, path, item)
+            _delete_open_windows_file(source)
+
+    @staticmethod
+    def _verify_retained_file(source, path, item):
+        identity = _file_snapshot(source, path)
+        if (identity[0] != item["byteCount"] or hashlib.file_digest(source, "sha256").hexdigest() != item["sha256"]
+                or identity != _file_snapshot(source, path)):
+            raise AppError("交接附件大小或摘要不匹配。", "changed")
+
+    @staticmethod
+    def _released_indexes(record, count):
+        indexes = record.get("releasedInputIndexes", [])
+        if not isinstance(indexes, list) or any(type(index) is not int or not 0 <= index < count for index in indexes):
+            raise ValueError("released input indexes")
+        return set(indexes)
+
+    @classmethod
+    def _stored_input_bytes(cls, record):
+        total = record["inputBytes"]
+        if record["status"] not in RELEASABLE_JOB_STATES:
+            return total
+        try:
+            items = record["manifest"]["items"]
+            released = cls._released_indexes(record, len(items))
+            remaining = total - sum(items[index]["byteCount"] for index in released)
+            if 0 <= remaining <= total:
+                return remaining
+        except (KeyError, TypeError, ValueError):
+            pass
+        return total
 
     def _export_work(self, folder, record, recognizer, document):
         attachments, sources, outputs, failures = [], [], [], []
@@ -537,18 +692,17 @@ class OcrProvider:
                              "exportFailures": failures}
 
     def _check_budget(self, extra):
-        jobs = list(self.root.glob("[0-9a-f]*"))
-        if len(jobs) >= MAX_PENDING:
-            raise AppError("已达到 128 个留存交接任务的上限。", "invalid")
-        for folder in jobs:
-            record = self._record(folder)
-            extra += record["inputBytes"] + sum(item["byteCount"] for item in record.get("result", []))
+        jobs = [self._refresh_job(folder) for folder in self._job_folders()]
+        if sum(record["status"] in {"pending", "executing"} for record in jobs) >= MAX_PENDING:
+            raise AppError("已达到 128 个待处理交接任务的上限。", "invalid")
+        for record in jobs:
+            extra += self._stored_input_bytes(record) + sum(item["byteCount"] for item in record.get("result", []))
         if extra > MAX_STORE_BYTES:
             raise AppError("已达到交接资料留存上限。", "invalid")
 
     def _record(self, folder):
         try:
-            data, _, _ = _read(self.root.resolve() / folder.name / "journal.json", 2 * MAX_MANIFEST_BYTES)
+            data, _, _ = _read(folder / "journal.json", 2 * MAX_MANIFEST_BYTES, replaceable=True)
             record = json.loads(data.decode("utf-8"))
             if record.get("schemaVersion") != 1 or record.get("internalID") != folder.name:
                 raise ValueError
@@ -566,7 +720,12 @@ class OcrProvider:
 
     def _summary(self, record):
         manifest = record["manifest"]
-        return {"requestID": manifest["requestID"], "status": "interrupted" if record["status"] == "executing" else record["status"],
+        status = record["status"]
+        if status == "executing":
+            status = "interrupted"
+        elif status == "cancelled" and record.get("errorCode") == "expired":
+            status = "expired"
+        return {"requestID": manifest["requestID"], "status": status,
                 "action": "ocr.files", "sourceBundleID": manifest["sourceBundleID"], "createdAt": manifest["createdAt"],
                 "expiresAt": manifest["expiresAt"], "parameters": manifest["parameters"],
                 "resultCount": len(record.get("result", [])), "errorCode": record.get("errorCode"),
@@ -580,6 +739,8 @@ class OcrProvider:
             return "notEligible"
         if record["status"] == "completed" and record.get("result"):
             return record.get("returnStatus", "unavailable")
+        if record["status"] == "cancelled" and record.get("errorCode") == "expired":
+            return "expired"
         if record["status"] != "pending":
             return "notEligible"
         try:

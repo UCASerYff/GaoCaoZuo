@@ -177,7 +177,10 @@ struct ScreenshotGaoSavedPackage {
     private let names: [String]
 
     init(_ url: URL) throws {
-        let root = try ScreenshotGaoPrivateIO.directory(url, requirePrivate: true)
+        try self.init(directory: ScreenshotGaoPrivateIO.directory(url, requirePrivate: true))
+    }
+
+    init(directory root: ScreenshotGaoFixedFD) throws {
         bytes = try Self.readManifest(root)
         manifest = try ScreenshotGaoActionTransport.decodeManifest(bytes)
         payload = try ScreenshotGaoPrivateIO.childDirectory(root, "payload", requirePrivate: true)
@@ -187,6 +190,32 @@ struct ScreenshotGaoSavedPackage {
             return components[0]
         }
         guard Set(names).count == names.count else { throw ScreenshotOCRReturn.unavailable() }
+    }
+
+    func verifyPayloadForCleanup(in directory: ScreenshotGaoFixedFD) throws -> () -> Bool {
+        let envelope = try ScreenshotGaoPrivateIO.regular(directory, components: ["manifest.json"])
+        let envelopeStatus = try envelope.statValue()
+        guard try ScreenshotGaoPrivateIO.read(envelope, maximum: Int64(ScreenshotGaoActionContract.maximumManifestBytes)) == bytes,
+              try Self.entries(in: directory, maximum: 2) == ["manifest.json", "payload"],
+              try Self.entries(in: payload, maximum: names.count) == Set(names) else { throw ScreenshotOCRReturn.unavailable() }
+        var snapshots: [(String, stat)] = []
+        for (item, member) in zip(manifest.items, names) {
+            let descriptor = try ScreenshotGaoPrivateIO.regular(payload, components: [member])
+            snapshots.append((member, try descriptor.statValue()))
+            try ScreenshotGaoPrivateIO.verify(descriptor, item: item)
+        }
+        guard Self.stillNamed(payload, in: directory, name: "payload"),
+              fsync(payload.value) == 0, fsync(directory.value) == 0 else { throw ScreenshotOCRReturn.unavailable() }
+        return {
+            func unchanged(_ name: String, in directory: ScreenshotGaoFixedFD, from old: stat) -> Bool {
+                var current = stat()
+                return fstatat(directory.value, name, &current, AT_SYMLINK_NOFOLLOW) == 0 && ScreenshotGaoPrivateIO.unchanged(old, current)
+            }
+            return Self.stillNamed(payload, in: directory, name: "payload") &&
+                unchanged("manifest.json", in: directory, from: envelopeStatus) && snapshots.allSatisfy { member, status in
+                    unchanged(member, in: payload, from: status)
+                }
+        }
     }
 
     func publish(to destination: ScreenshotGaoFixedFD, name: String, allowIdentical: Bool = false,
@@ -254,13 +283,13 @@ struct ScreenshotGaoSavedPackage {
         return a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
-    private static func stillNamed(_ directory: ScreenshotGaoFixedFD, in parent: ScreenshotGaoFixedFD, name: String) -> Bool {
+    static func stillNamed(_ directory: ScreenshotGaoFixedFD, in parent: ScreenshotGaoFixedFD, name: String) -> Bool {
         var current = stat()
         guard let opened = try? directory.statValue(), fstatat(parent.value, name, &current, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
         return current.st_mode & S_IFMT == S_IFDIR && current.st_dev == opened.st_dev && current.st_ino == opened.st_ino
     }
 
-    private static func entries(in directory: ScreenshotGaoFixedFD, maximum: Int) throws -> Set<String> {
+    static func entries(in directory: ScreenshotGaoFixedFD, maximum: Int) throws -> Set<String> {
         let fd = openat(directory.value, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw ScreenshotOCRReturn.unavailable() }
         guard let stream = fdopendir(fd) else { close(fd); throw ScreenshotOCRReturn.unavailable() }

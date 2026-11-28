@@ -2,8 +2,11 @@
 
 搞操作是一款原生 macOS 操作增强工具，把文件处理、窗口控制、剪贴板、压缩包与自定义动作集中到一个操作库，通过主窗口、菜单栏、快捷面板、访达菜单、系统服务和输入规则调用。
 
-当前源码为 **V1.18 / build 20**（首版 V1.00 / build 1）。运行要求为 Apple Silicon Mac、macOS 14 或更高版本。独立 Bundle ID 为 `com.gaoseries.GaoCaoZuo`。
+当前源码为 **V1.19 / build 21**（首版 V1.00 / build 1）。运行要求为 Apple Silicon Mac、macOS 14 或更高版本。独立 Bundle ID 为 `com.gaoseries.GaoCaoZuo`。
 
+## V1.19 更新
+
+OCR 交接结束后，搞操作核对并回收已无任务引用的输入暂存。可继续恢复的任务保留所需附件。已生成的结果可继续手工导出，已回传的结果由接收方安排审核。120 秒有效期用于验证交接传输。
 
 ## V1.18 更新
 

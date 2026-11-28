@@ -361,6 +361,8 @@ def dispatch(app: App, path: str, payload: dict):
         return app.ocr_provider.receive(Path(payload["path"]))
     if path == "/api/ocr-provider/approve":
         return app.remember_ocr_review(app.ocr_provider.approve(payload["requestID"], payload.get("confirm") is True))
+    if path == "/api/ocr-provider/cancel":
+        return app.remember_ocr_review(app.ocr_provider.cancel(payload["requestID"], payload.get("confirm") is True))
     if path == "/api/ocr-provider/return":
         return app.remember_ocr_review(app.ocr_provider.return_result(payload["requestID"]))
     if path == "/api/ocr-provider/result":

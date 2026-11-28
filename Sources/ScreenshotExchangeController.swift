@@ -28,6 +28,7 @@ final class ScreenshotExchangeController {
     private var ledger: ScreenshotGaoProcessedRequestStore?
     private var active = false
     private var ocrCancellation: ScreenshotOCRCancellationToken?
+    private var ocrStageCleanup: Task<Void, Never>?
     private var externalCapture: ScreenshotActionTaskHandle<ScreenshotCapturedFrame?>?
     private var sending = Set<String>()
     var isExecuting: Bool { active || !sending.isEmpty }
@@ -53,6 +54,26 @@ final class ScreenshotExchangeController {
             ledger = try ScreenshotGaoProcessedRequestStore(root: model.store.exchange)
             restorePendingResults()
         } catch { model.message = error.localizedDescription }
+        scheduleOCRStageCleanup()
+    }
+
+    private func scheduleOCRStageCleanup() {
+        ocrStageCleanup?.cancel()
+        guard let ledger else { ocrStageCleanup = nil; return }
+        ocrStageCleanup = Task.detached(priority: .utility) {
+            while !Task.isCancelled, let deadline = ledger.reclaimOCRStages() {
+                let delay = max(0.01, min(deadline.timeIntervalSinceNow, ScreenshotGaoActionContract.ttl))
+                do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func discardUnregisteredOCR(_ package: ScreenshotGaoValidatedPackage) {
+        let exchange = model.store.exchange
+        Task.detached(priority: .utility) {
+            try? ScreenshotGaoOCRStageCleanup.discardUnregistered(package, exchangeRoot: exchange)
+        }
     }
 
     func receive(_ url: URL) async {
@@ -62,10 +83,25 @@ final class ScreenshotExchangeController {
             guard model.canBeginOperation() else { return }
             guard let ledger, model.store.writable else { throw ScreenshotAppIssue.message("交接资料不可写，已停止接收。") }
             let package = try ScreenshotGaoActionTransport.receive(packageURL: url, exchangeRoot: model.store.exchange)
-            switch try ledger.receive(package) {
+            defer {
+                if let lease = package.ocrStageLease {
+                    lease.endUse()
+                    scheduleOCRStageCleanup()
+                }
+            }
+            let receipt: ScreenshotGaoRequestReceipt
+            do { receipt = try ledger.receive(package) }
+            catch let error as ScreenshotGaoActionIssue where error.code == "requestCollision" {
+                discardUnregisteredOCR(package)
+                throw error
+            }
+            switch receipt {
             case .duplicate(let old):
                 // Only this delivery's fresh, private copy is redundant.
-                defer { try? FileManager.default.removeItem(at: package.stagingURL) }
+                defer {
+                    if package.ocrStageLease != nil { discardUnregisteredOCR(package) }
+                    else { try? FileManager.default.removeItem(at: package.stagingURL) }
+                }
                 if old.resultPackageName != nil {
                     try restoreStoredResult(old, originalRequest: package.manifest)
                     model.message = "该请求已处理：\(old.phase.rawValue)。已有结果已恢复到待发送列表，没有再次执行。"

@@ -169,6 +169,10 @@ enum ScreenshotGaoPrivateIO {
 }
 
 enum ScreenshotGaoActionTransport {
+    static func stagedName(for item: ScreenshotGaoActionItem, at index: Int) -> String {
+        String(index) + "-" + ScreenshotGaoActionContract.safeFilename(URL(fileURLWithPath: item.relativePath).lastPathComponent)
+    }
+
     static func verifyStagedOCR(_ package: ScreenshotGaoValidatedPackage) throws {
         let directory = try ScreenshotGaoPrivateIO.directory(package.stagingURL, requirePrivate: true)
         let manifest = try ScreenshotGaoPrivateIO.read(ScreenshotGaoPrivateIO.regular(directory, components: ["manifest.json"]), maximum: Int64(ScreenshotGaoActionContract.maximumManifestBytes))
@@ -201,7 +205,7 @@ enum ScreenshotGaoActionTransport {
             var stagedItems: [ScreenshotGaoStagedItem] = []
             for (index,item) in manifest.items.enumerated() {
                 let fd = try ScreenshotGaoPrivateIO.regular(payload,components:ScreenshotGaoActionContract.payloadComponents(item.relativePath))
-                let name = String(index) + "-" + ScreenshotGaoActionContract.safeFilename(URL(fileURLWithPath:item.relativePath).lastPathComponent)
+                let name = stagedName(for: item, at: index)
                 _ = try ScreenshotGaoPrivateIO.copy(fd,to:staging,name:name,maximum:item.byteCount,expectedSize:item.byteCount,expectedSHA256:item.sha256,chunkObserver:chunkObserver)
                 stagedItems.append(ScreenshotGaoStagedItem(item:item,url:stagingURL.appendingPathComponent(name)))
             }
@@ -210,7 +214,12 @@ enum ScreenshotGaoActionTransport {
             if manifest.kind == "request", ["documents.newText","text.translate"].contains(manifest.action) {
                 guard let text = stagedItems.first, String(data:try Data(contentsOf:text.url),encoding:.utf8) != nil else { throw ScreenshotGaoActionContract.reject("invalidUTF8","文字交接必须是有效 UTF-8 文件。") }
             }
-            return ScreenshotGaoValidatedPackage(manifest:manifest,manifestSHA256:ScreenshotFileSafety.digest(bytes),stagingURL:stagingURL,stagedItems:stagedItems)
+            let ocrStageLease: ScreenshotGaoOCRStageLease?
+            if manifest.kind == "request", manifest.action == ScreenshotOCRReturnBinding.action,
+               manifest.targetBundleID == ScreenshotGaoActionContract.bundleID {
+                ocrStageLease = try ScreenshotGaoOCRStageLease(directory: staging, name: stageName, manifest: manifest)
+            } else { ocrStageLease = nil }
+            return ScreenshotGaoValidatedPackage(manifest:manifest,manifestSHA256:ScreenshotFileSafety.digest(bytes),stagingURL:stagingURL,stagedItems:stagedItems,ocrStageLease:ocrStageLease)
         } catch {
             // This fresh UUID directory belongs only to this failed receive operation.
             try? FileManager.default.removeItem(at:stagingURL)

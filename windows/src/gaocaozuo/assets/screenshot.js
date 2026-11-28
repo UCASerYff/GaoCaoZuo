@@ -814,7 +814,7 @@ function screenshotHistoryPage() {
   return box("shot-split shot-history-split", providerPanel(), box("stack", history, pinPanel));
 }
 const providerLabels = {
-  pending: "待复核", completed: "已完成", partial: "部分完成", failed: "失败", interrupted: "已中断", expired: "已过期",
+  pending: "待复核", completed: "已完成", partial: "部分完成", failed: "失败", interrupted: "已中断", expired: "已过期", cancelled: "已取消",
 };
 const providerReturnApps = new Map([
   ["com.gaoseries.GaoWenJian", "搞文件"], ["com.academic-achievement.manager", "搞研究"],
@@ -879,7 +879,16 @@ function reviewProviderJob(job) {
     ...(job.errors || []).map(item => el("p", typeof item === "string" ? item : item.message || item.errorCode || "有输出未完成。", "error")),
   ];
   if (job.status === "pending") {
-    const current = formDialog("复核 OCR 交接", details, async () => {
+    const reject = button("拒绝此交接…", () => {
+      current.close();
+      return confirmAction("拒绝 OCR 交接", "拒绝后释放此请求的暂存附件。发起应用中的原文件会保留。", async () => {
+        const latest = await api("/api/ocr-provider/cancel", {requestID: job.requestID, confirm: true});
+        rememberProviderJob(latest);
+        refreshShotView("history");
+        say(providerLabels[latest.status] || latest.status);
+      }, "拒绝交接", {danger: true});
+    });
+    const current = formDialog("复核 OCR 交接", [...details, reject], async () => {
       const completed = await progress("正在本机处理交接…", () => api("/api/ocr-provider/approve", {requestID: job.requestID, confirm: true}));
       say(providerLabels[completed.status] || completed.status, completed.status === "failed");
       updateJob(current, completed);

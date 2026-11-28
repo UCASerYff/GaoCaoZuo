@@ -28,6 +28,17 @@ import Darwin
             return
         }
         setbuf(stdout,nil)
+        if CommandLine.arguments.contains("--ocr-staging-lifecycle-only") {
+            let arguments = CommandLine.arguments
+            guard let index = arguments.firstIndex(of: "--data-dir"), index + 1 < arguments.count else {
+                throw DataFailure.message("OCR staging tests require an isolated test directory.")
+            }
+            let data = URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
+            try FileManager.default.createDirectory(at: data, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try ScreenshotOCRReturnTests.run(in: data)
+            try ScreenshotOCRReturnTests.runStagingLifecycle(in: data)
+            return
+        }
         if CommandLine.arguments.contains("--shortcut-alias-icons-only") {
             let arguments = CommandLine.arguments
             guard let index = arguments.firstIndex(of: "--data-dir"), index + 1 < arguments.count else {
@@ -50,6 +61,7 @@ import Darwin
             try runAutomationPreviewTests()
             try runShortcutAliasIconsTests(in: data)
             try ScreenshotOCRReturnTests.run(in: data)
+            try ScreenshotOCRReturnTests.runStagingLifecycle(in: data)
             try await runScreenshotLongCaptureBatchTests()
             try await runGaoActionTests()
             try runScreenshotBackupRemovalTests()

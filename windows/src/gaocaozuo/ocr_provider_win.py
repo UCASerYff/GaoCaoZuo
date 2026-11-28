@@ -7,6 +7,7 @@ import ctypes.wintypes as w
 import msvcrt
 import ntpath
 import os
+from contextlib import contextmanager
 
 from gaocaozuo.errors import AppError
 from gaocaozuo.native_win import kernel
@@ -32,12 +33,12 @@ class ByHandleFileInformation(c.Structure):
                 ("size_low", w.DWORD), ("links", w.DWORD), ("index_high", w.DWORD), ("index_low", w.DWORD)]
 
 
-def _open_windows_file(path):
+def _open_windows_file(path, *, delete=False, replaceable=False):
     generic_read, share_read, open_existing = 0x80000000, 0x1, 3
     open_reparse_point, backup_semantics = 0x00200000, 0x02000000
     create = kernel("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
     # Hold this handle throughout the read to exclude writable and deletion handles.
-    handle = create(str(path), generic_read, share_read, None, open_existing,
+    handle = create(str(path), generic_read | (0x10000 if delete else 0), share_read | (4 if replaceable else 0), None, open_existing,
                     open_reparse_point | backup_semantics, None)
     if handle == c.c_void_p(-1).value:
         raise c.WinError(c.get_last_error())
@@ -53,6 +54,31 @@ def _open_windows_file(path):
         if isinstance(exc, IsADirectoryError):
             raise AppError("交接包目录或附件必须为普通、独立的文件对象。", "unsafe") from exc
         raise
+
+
+@contextmanager
+def _windows_reservation(path):
+    create = kernel("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    # CREATE_NEW also respects older builds' reservation files. A new
+    # reservation disappears when its owner exits, including a process crash.
+    handle = create(str(path), 0x10000, 0, None, 1, 0x04000000, None)
+    if handle == c.c_void_p(-1).value:
+        error = c.get_last_error()
+        if error in (32, 80, 183):  # Sharing violation or an existing reservation.
+            raise FileExistsError(path)
+        raise c.WinError(error)
+    try:
+        yield
+    finally:
+        kernel("CloseHandle", w.BOOL, w.HANDLE)(handle)
+
+
+def _delete_open_windows_file(source):
+    handle = msvcrt.get_osfhandle(source.fileno())
+    delete = c.c_ubyte(1)  # FILE_DISPOSITION_INFO.DeleteFile
+    query = kernel("SetFileInformationByHandle", w.BOOL, w.HANDLE, c.c_int, w.LPVOID, w.DWORD)
+    if not query(handle, 4, c.byref(delete), c.sizeof(delete)):  # FileDispositionInfo
+        raise c.WinError(c.get_last_error())
 
 
 def _file_identity(handle, query):

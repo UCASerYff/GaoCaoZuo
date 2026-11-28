@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum ScreenshotOCRReturnTests {
@@ -103,6 +104,166 @@ enum ScreenshotOCRReturnTests {
         print("Screenshot OCR automatic return PASS: both senders, original digest, expiry, conflicts, symlinks and retained result")
     }
 
+    static func runStagingLifecycle(in root: URL) throws {
+        let now = ScreenshotGaoActionContract.date("2026-11-27T02:00:00.250Z")!
+        let complete = try Fixture(root, source: "com.gaoseries.GaoWenJian", now: now, uppercase: true)
+        let requestID = complete.request.manifest.requestID
+        let original = try Data(contentsOf: complete.input)
+        let saved = try ScreenshotGaoSavedPackage(complete.result)
+        try complete.writeTicket()
+        try check(complete.publish() == .published, "Completed result did not publish before cleanup")
+        try complete.ledger.recordAutomaticOCRReturn(requestID: requestID, packageName: complete.result.lastPathComponent, digest: complete.resultDigest, status: .published)
+        let returnedManifest = try Data(contentsOf: complete.destination.appendingPathComponent("manifest.json"))
+
+        let reopened = try ScreenshotGaoProcessedRequestStore(root: complete.exchange)
+        _ = reopened.reclaimOCRStages(now: now)
+        try check(exists(complete.request.stagingURL) && exists(complete.derivedOutput), "An active worker lease did not protect its input and derived files")
+        complete.request.ocrStageLease?.endUse()
+        _ = reopened.reclaimOCRStages(now: now.addingTimeInterval(121))
+        try check(!exists(complete.request.stagingURL) && !exists(complete.derivedOutput), "Completed, unreferenced OCR staging was not reclaimed")
+        try check(try Data(contentsOf: complete.input) == original && exists(complete.outbound), "Cleanup changed the sender's original input or sealed request")
+        try check(try Data(contentsOf: complete.destination.appendingPathComponent("manifest.json")) == returnedManifest, "Expiry cleanup changed an already published result")
+        try check(try ScreenshotGaoSavedPackage(complete.result).bytes == saved.bytes, "Cleanup changed the provider's saved result")
+        let durable = try ScreenshotGaoProcessedRequestStore(root: complete.exchange)
+        try check(durable.lookup(requestID)?.ocrStage == nil && durable.lookup(requestID)?.automaticReturn == .published, "Cleanup did not preserve the durable publication receipt")
+
+        // Manual re-envelope uses the retained provider payload, without the deleted input or Derived output.
+        let checked = try ScreenshotGaoActionTransport.receive(packageURL: complete.result, exchangeRoot: complete.exchange,
+                                                               expectedTargetBundleID: complete.binding.sourceBundleID, now: now)
+        let copied = checked.stagedItems.map { ScreenshotGaoOutgoingFile(url: $0.url, uti: $0.item.uti, id: $0.item.id) }
+        let refreshed = try ScreenshotGaoActionWriter.writeResult(inReplyTo: complete.request.manifest, status: "completed", items: copied,
+                            provenance: saved.manifest.provenance ?? [:], exchangeRoot: complete.exchange, now: now.addingTimeInterval(121))
+        let reviewed = try ScreenshotGaoActionTransport.receive(packageURL: refreshed, exchangeRoot: complete.exchange,
+                            expectedTargetBundleID: complete.binding.sourceBundleID, now: now.addingTimeInterval(121))
+        try check(reviewed.manifest.requestID != saved.manifest.requestID && reviewed.manifest.inReplyTo == requestID &&
+                  reviewed.manifest.items.map(\.sha256) == saved.manifest.items.map(\.sha256) && durable.allRecords().count == 1,
+                  "Manual re-envelope did not preserve the payload and request binding without creating a new provider job")
+        let repeated = try ScreenshotGaoActionTransport.receive(packageURL: complete.outbound, exchangeRoot: complete.exchange, now: now)
+        switch try durable.receive(repeated, now: now) {
+        case .duplicate: break
+        case .new: throw testFailure("Reclaiming input allowed the same request to run again")
+        }
+        try ScreenshotGaoOCRStageCleanup.discardUnregistered(repeated, exchangeRoot: complete.exchange)
+        try check(!exists(repeated.stagingURL) && durable.allRecords().count == 1, "Duplicate delivery left its unowned temporary input or modified the original receipt")
+        let manifestURL = complete.outbound.appendingPathComponent("manifest.json")
+        let bytes = try Data(contentsOf: manifestURL)
+        try (bytes + Data("\n".utf8)).write(to: manifestURL)
+        let collision = try ScreenshotGaoActionTransport.receive(packageURL: complete.outbound, exchangeRoot: complete.exchange, now: now)
+        do {
+            _ = try durable.receive(collision, now: now)
+            throw testFailure("Cleanup erased the same-UUID/different-digest collision fence")
+        } catch let error as ScreenshotGaoActionIssue where error.code == "requestCollision" {}
+        try ScreenshotGaoOCRStageCleanup.discardUnregistered(collision, exchangeRoot: complete.exchange)
+        try check(!exists(collision.stagingURL) && durable.lookup(requestID)?.manifestSHA256 == complete.binding.requestManifestSHA256,
+                  "Rejecting a collision did not preserve the original receipt")
+
+        let pending = try Intake(root, now: now)
+        let expiry = ScreenshotGaoActionContract.date(pending.package.manifest.expiresAt)!
+        let stale = try ScreenshotGaoProcessedRequestStore(root: pending.exchange)
+        _ = stale.reclaimOCRStages(now: expiry)
+        try check(exists(pending.package.stagingURL) && stale.lookup(pending.id)?.phase == .received,
+                  "An expired request still in review was marked or removed while leased")
+        _ = try pending.ledger.transition(requestID: pending.id, to: .approved, now: now)
+        pending.package.ocrStageLease?.endUse()
+        try check(pending.ledger.reclaimOCRStages(now: now) == expiry && exists(pending.package.stagingURL), "A valid pending input was removed or lost its expiry wakeup")
+        _ = stale.reclaimOCRStages(now: expiry)
+        try check(exists(pending.package.stagingURL), "A stale ledger generation removed a newer stage")
+        let afterCrash = try ScreenshotGaoProcessedRequestStore(root: pending.exchange)
+        _ = afterCrash.reclaimOCRStages(now: expiry)
+        try check(!exists(pending.package.stagingURL) && afterCrash.lookup(pending.id)?.phase == .cancelled &&
+                  afterCrash.lookup(pending.id)?.errorCode == "expired", "Expired pending cleanup after restart lost its terminal journal or left its input")
+
+        let interleaved = try Intake(root, now: now)
+        interleaved.package.ocrStageLease?.endUse()
+        let staleWorker = try ScreenshotGaoProcessedRequestStore(root: interleaved.exchange)
+        var committedConcurrently = false
+        _ = staleWorker.reclaimOCRStages(now: expiry) {
+            _ = try interleaved.ledger.transition(requestID: interleaved.id, to: .approved, now: now)
+            _ = try interleaved.ledger.transition(requestID: interleaved.id, to: .executing, now: now)
+            committedConcurrently = true
+        }
+        try check(committedConcurrently && exists(interleaved.package.stagingURL) &&
+                  interleaved.ledger.lookup(interleaved.id)?.phase == .executing,
+                  "A later writer raced verified staging and did not protect its executing request")
+
+        let blocked = try Intake(root, now: now)
+        blocked.package.ocrStageLease?.endUse()
+        do {
+            let writer = try ScreenshotGaoFixedFD(open(blocked.exchange.appendingPathComponent(".ProcessedRequests.lock").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC))
+            try check(flock(writer.value, LOCK_EX | LOCK_NB) == 0, "Fixture could not take the durable writer fence")
+            defer { _ = flock(writer.value, LOCK_UN) }
+            _ = blocked.ledger.reclaimOCRStages(now: expiry)
+            try check(exists(blocked.package.stagingURL) && blocked.ledger.lookup(blocked.id)?.phase == .received,
+                      "A blocked durable write changed history or left the owner without its staged input")
+        }
+
+        let cancelled = try Intake(root, now: now)
+        _ = try cancelled.ledger.transition(requestID: cancelled.id, to: .cancelled, errorCode: "userCancelled", now: now)
+        cancelled.package.ocrStageLease?.endUse()
+        _ = cancelled.ledger.reclaimOCRStages(now: now)
+        try check(!exists(cancelled.package.stagingURL) && cancelled.ledger.lookup(cancelled.id)?.errorCode == "userCancelled", "Cancelled input was kept or its receipt was lost")
+
+        for phase in [ScreenshotGaoRequestPhase.cancelled, .partial, .executing, .failed, .unsupported] {
+            let held = try Intake(root, now: now)
+            _ = try held.ledger.transition(requestID: held.id, to: .approved, now: now)
+            _ = try held.ledger.transition(requestID: held.id, to: .executing, now: now)
+            if phase != .executing { _ = try held.ledger.transition(requestID: held.id, to: phase, now: now) }
+            if phase == .cancelled {
+                let derived = held.exchange.appendingPathComponent("Derived/" + held.id, isDirectory: true)
+                _ = try ScreenshotGaoPrivateIO.directory(derived, create: true, requirePrivate: true)
+                try Data("retained OCR recovery marker".utf8).write(to: derived.appendingPathComponent("OCR-recovery.json"))
+            }
+            held.package.ocrStageLease?.endUse()
+            let store = try ScreenshotGaoProcessedRequestStore(root: held.exchange)
+            _ = store.reclaimOCRStages(now: expiry)
+            try check(exists(held.package.stagingURL), "Recovery-referenced or interrupted \(phase.rawValue) input was removed")
+        }
+
+        let tampered = try Intake(root, now: now)
+        tampered.package.ocrStageLease?.endUse()
+        let unknown = tampered.package.stagingURL.appendingPathComponent("unrelated")
+        try Data("keep".utf8).write(to: unknown)
+        _ = tampered.ledger.reclaimOCRStages(now: expiry)
+        try check(exists(unknown) && exists(tampered.package.stagedItems[0].url), "A stage with unrecognized content was partially removed")
+
+        let linked = try Intake(root, now: now)
+        linked.package.ocrStageLease?.endUse()
+        let displaced = linked.package.stagingURL.deletingLastPathComponent().appendingPathComponent("retained-stage", isDirectory: true)
+        try FileManager.default.moveItem(at: linked.package.stagingURL, to: displaced)
+        try FileManager.default.createSymbolicLink(at: linked.package.stagingURL, withDestinationURL: displaced)
+        _ = linked.ledger.reclaimOCRStages(now: expiry)
+        try check(exists(displaced.appendingPathComponent("manifest.json")) && linked.ledger.lookup(linked.id)?.ocrStage != nil,
+                  "Cleanup followed an old stage name linked to another directory")
+
+        let legacy = try Intake(root, now: now, trackStage: false)
+        legacy.package.ocrStageLease?.endUse()
+        _ = try ScreenshotGaoProcessedRequestStore(root: legacy.exchange).reclaimOCRStages(now: expiry)
+        try check(exists(legacy.package.stagingURL), "Unbound legacy history was swept by expiry")
+        print("Screenshot OCR input lifecycle PASS: exact ownership, active lease, restart, expiry, recovery, result export and immutability")
+    }
+
+    private struct Intake {
+        let exchange: URL
+        let package: ScreenshotGaoValidatedPackage
+        let ledger: ScreenshotGaoProcessedRequestStore
+        var id: String { package.manifest.requestID }
+
+        init(_ root: URL, now: Date, trackStage: Bool = true) throws {
+            let directory = root.appendingPathComponent("OCR-Intake-" + UUID().uuidString, isDirectory: true)
+            _ = try ScreenshotGaoPrivateIO.directory(directory, create: true, requirePrivate: true)
+            exchange = directory.appendingPathComponent("Exchange", isDirectory: true)
+            let input = directory.appendingPathComponent("fixture.png")
+            try Data("isolated synthetic input".utf8).write(to: input)
+            let out = try ScreenshotGaoActionWriter.writeRequest(action: "ocr.files", items: [.init(url: input, uti: "public.png")],
+                sourceBundleID: "com.gaoseries.GaoWenJian", targetBundleID: ScreenshotGaoActionContract.bundleID, exchangeRoot: exchange, now: now)
+            package = try ScreenshotGaoActionTransport.receive(packageURL: out, exchangeRoot: exchange, now: now)
+            ledger = try ScreenshotGaoProcessedRequestStore(root: exchange)
+            var incoming = package
+            if !trackStage { incoming.ocrStageLease = nil }
+            _ = try ledger.receive(incoming, now: now)
+        }
+    }
+
     private static func checkWriterMilliseconds(_ fixture: Fixture) throws {
         let contract = ScreenshotGaoActionContract.self
         let manifest = try ScreenshotGaoActionTransport.decodeManifest(Data(contentsOf: fixture.result.appendingPathComponent("manifest.json")))
@@ -139,6 +300,9 @@ enum ScreenshotOCRReturnTests {
         let exchange: URL
         let clock: Date
         let request: ScreenshotGaoValidatedPackage
+        let input: URL
+        let outbound: URL
+        let derivedOutput: URL
         let ledger: ScreenshotGaoProcessedRequestStore
         let binding: ScreenshotOCRReturnBinding
         let slot: URL
@@ -159,11 +323,12 @@ enum ScreenshotOCRReturnTests {
             clock = now
             root = directory.appendingPathComponent("OcrReturns-v1", isDirectory: true)
             exchange = directory.appendingPathComponent("Exchange", isDirectory: true)
-            let input = directory.appendingPathComponent("fixture.png")
+            input = directory.appendingPathComponent("fixture.png")
             try Data("generated transport-only fixture".utf8).write(to: input)
             let out = try ScreenshotGaoActionWriter.writeRequest(action: "ocr.files", items: [.init(url: input, uti: "public.png", id: "original")],
                  sourceBundleID: source, targetBundleID: ScreenshotGaoActionContract.bundleID, exchangeRoot: exchange, now: now,
                  requestID: UUID(uuidString: "ABCDEFAB-CDEF-4ABC-8DEF-ABCDEFABCDEF")!)
+            outbound = out
             let manifestURL = out.appendingPathComponent("manifest.json")
             // The fixture's exact raw bytes (including whitespace and optional fractional seconds) are the contract.
             var object = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
@@ -179,8 +344,11 @@ enum ScreenshotOCRReturnTests {
             slot = root.appendingPathComponent(binding.requestID.lowercased(), isDirectory: true)
             try FileManager.default.createDirectory(at: slot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
-            let output = directory.appendingPathComponent("recognized.txt")
-            try resultBytes.write(to: output)
+            let derived = exchange.appendingPathComponent("Derived/" + binding.requestID, isDirectory: true)
+            _ = try ScreenshotGaoPrivateIO.directory(derived, create: true, requirePrivate: true)
+            derivedOutput = derived.appendingPathComponent("OCR-1.txt")
+            try resultBytes.write(to: derivedOutput)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: derivedOutput.path)
             let item = request.manifest.items[0]
             let sourceMap: [String: ScreenshotGaoJSONValue] = ["sourceID": .string("page-source"), "sourceItemID": .string(item.id), "sourceSHA256": .string(item.sha256)]
             var sourceWithPages = sourceMap
@@ -189,7 +357,7 @@ enum ScreenshotOCRReturnTests {
             var outputWithFormat = sourceMap
             outputWithFormat["resultItemID"] = .string("recognized")
             outputWithFormat["format"] = .string("text")
-            result = try ScreenshotGaoActionWriter.writeResult(inReplyTo: request.manifest, status: "completed", items: [.init(url: output, uti: "public.utf8-plain-text", id: "recognized")],
+            result = try ScreenshotGaoActionWriter.writeResult(inReplyTo: request.manifest, status: "completed", items: [.init(url: derivedOutput, uti: "public.utf8-plain-text", id: "recognized")],
                 provenance: ["requestManifestSHA256": .string(expectedDigest), "sources": .array([.object(sourceWithPages)]), "outputs": .array([.object(outputWithFormat)])], exchangeRoot: exchange, now: now)
             resultDigest = try ScreenshotFileSafety.digest(Data(contentsOf: result.appendingPathComponent("manifest.json")))
             ledger = try ScreenshotGaoProcessedRequestStore(root: exchange)
