@@ -317,21 +317,16 @@ class Handler(BaseHTTPRequestHandler):
 
 def dispatch(app: App, path: str, payload: dict):
     if path.startswith("/api/shortcut-icons/"):
-        endpoint = path.rsplit("/", 1)[-1]
+        endpoint = path.removeprefix("/api/shortcut-icons/")
         if endpoint == "pick":
-            from gaocaozuo.shell_win import pick_file
-
+            if payload.get("kind") != "shortcuts":
+                raise AppError("请选择受支持的本地文件。", "invalid")
             if not app.desktop:
                 raise AppError("此会话未打开交互工作台。", "unavailable")
-            kinds = {"shortcuts": ("files", True, (("Windows 快捷方式", "*.lnk"),)),
-                     "ico": ("files", False, (("ICO 图标", "*.ico"),)),
-                     "original-pack": ("files", False, (("AI-Mascot-Icons.exe", "AI-Mascot-Icons.exe"),)),
-                     "folder": ("directory", False, ())}
-            if payload.get("kind") not in kinds:
-                raise AppError("请选择受支持的本地文件。", "invalid")
-            kind, multiple, filetypes = kinds[payload["kind"]]
-            return {"paths": pick_file(kind, multiple, filetypes=filetypes)}
-        if endpoint in {"apply", "restore", "import", "originals"} and not app.store.shortcut_icons_writable:
+            from gaocaozuo.shell_win import pick_file
+
+            return {"paths": pick_file("files", True, filetypes=(("Windows 快捷方式", "*.lnk"),))}
+        if endpoint in {"apply", "restore"} and not app.store.shortcut_icons_writable:
             raise AppError("请先建立可写的本机设置，再修改快捷方式图标。", "unavailable")
         return app.shortcut_icons.dispatch(endpoint, payload)
     if path == "/api/archive/edit/preview":

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import struct
@@ -59,26 +60,57 @@ def test_migrated_icon_profile_can_apply_and_restore_without_settings(tmp_path, 
     data = tmp_path / "profile"
     ico = tmp_path / "ChatGPT.ico"
     Image.new("RGBA", (96, 96), (255, 0, 11, 255)).save(ico)
+
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest()
+
+    state = data / "ShortcutIcons" / "state.json"
+    legacy = state.parent / "Icons" / (digest(ico.read_bytes()) + ".ico")
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(ico.read_bytes())
     link = tmp_path / "ChatGPT.lnk"
     original = _shortcut_fixture(r"C:\Synthetic\artist.ico")
-    link.write_bytes(original)
+    previously_applied = ShellLink(original).with_icon(legacy)
+    link.write_bytes(previously_applied)
+    state.write_text(json.dumps({"schema": 1, "roles": {"chatgpt": digest(legacy.read_bytes())}, "links": {
+        os.path.normcase(str(link)): {"originalHash": digest(original), "originalIcon": ShellLink(original).icon_metadata(),
+                                     "before": digest(previously_applied), "after": digest(previously_applied)}
+    }}), encoding="utf-8")
+    previous_record = state.read_bytes()
 
     def replace_shortcut(path, before, after):
         assert path.read_bytes() == before
         path.write_bytes(after)
 
     platform = SimpleNamespace(source_path=lambda value, suffixes, maximum: Path(value),
-                               replace_shortcut=replace_shortcut, notify_shortcut=lambda path: None)
+                               replace_shortcut=replace_shortcut, notify_shortcut=lambda path: None,
+                               user_folders=lambda: ())
     monkeypatch.setattr(ShortcutIcons, "_platform", staticmethod(lambda: platform))
-    ShortcutIcons(data).dispatch("import", {"role": "chatgpt", "path": str(ico)})
 
     app = App(data)
     assert app.snapshot()["status"] == "missing"
     assert app.snapshot()["shortcutIconsWritable"] is True
-    item = {"path": str(link), "role": "chatgpt", "variant": "local"}
+    roles = dispatch(app, "/api/shortcut-icons/list", {})["roles"]
+    assert {role["id"] for role in roles} == {"chatgpt", "claude", "gemini", "grok", "deepseek", "kimi", "glm", "qwen"}
+    for role in roles:
+        assert role["hdPreview"] == f"/mascots/{role['id']}.png"
+        assert "localPreview" not in role
+    item = {"path": str(link), "role": "chatgpt"}
+    blocked = dispatch(app, "/api/shortcut-icons/apply", {"confirm": True, "items": [{**item, "variant": "local"}]})
+    assert not blocked["items"][0]["ok"]
+    assert link.read_bytes() == previously_applied and state.read_bytes() == previous_record
+    with monkeypatch.context() as bundled_missing:
+        bundled_missing.setattr(ShortcutIcons, "_bundled_path", lambda self, role: None)
+        blocked = dispatch(app, "/api/shortcut-icons/apply", {"confirm": True, "items": [item]})
+        assert not blocked["items"][0]["ok"]
+    assert link.read_bytes() == previously_applied and state.read_bytes() == previous_record
+
     applied = dispatch(app, "/api/shortcut-icons/apply", {"confirm": True, "items": [item]})
     assert applied["items"] == [{"path": str(link), "ok": True}]
-    assert Path(ShellLink(link.read_bytes()).icon_path).read_bytes() == ico.read_bytes()
+    hd = Path(ShellLink(link.read_bytes()).icon_path)
+    assert hd != legacy and hd.is_file()
+    assert legacy.read_bytes() == ico.read_bytes()
+    assert json.loads(state.read_text(encoding="utf-8"))["roles"] == {"chatgpt": digest(ico.read_bytes())}
 
     app = App(data)
     restored = dispatch(app, "/api/shortcut-icons/restore", {"confirm": True, "items": [{"path": str(link)}]})
@@ -86,12 +118,31 @@ def test_migrated_icon_profile_can_apply_and_restore_without_settings(tmp_path, 
     assert link.read_bytes() == original
     assert not (data / "settings.json").exists()
 
-    state = data / "ShortcutIcons" / "state.json"
     saved = state.read_bytes()
     dispatch(app, "/api/settings/create", {})
     assert app.snapshot()["status"] == "ready"
     assert app.snapshot()["shortcutIconsWritable"] is True
     assert state.read_bytes() == saved
+
+
+@pytest.mark.parametrize(("endpoint", "payload", "code"), [
+    ("originals", {"path": "old.exe"}, "not-found"),
+    ("import", {"role": "chatgpt", "path": "old.ico"}, "not-found"),
+    ("pick", {"kind": "original-pack"}, "invalid"),
+    ("pick", {"kind": "folder"}, "invalid"),
+    ("pick", {"kind": "ico"}, "invalid"),
+])
+def test_retired_icon_ingress_is_unreachable(tmp_path, monkeypatch, endpoint, payload, code):
+    from gaocaozuo import shell_win
+
+    app = App(tmp_path)
+    app.desktop = object()
+    monkeypatch.setattr(ShortcutIcons, "_platform", staticmethod(lambda: object()))
+    monkeypatch.setattr(shell_win, "pick_file", lambda *args, **kwargs: pytest.fail("obsolete file picker opened"))
+    with pytest.raises(AppError) as raised:
+        dispatch(app, "/api/shortcut-icons/" + endpoint, payload)
+    assert raised.value.code == code
+    assert not (tmp_path / "ShortcutIcons").exists()
 
 
 @pytest.mark.parametrize(("state", "extra"), [(b"{", None), (b'{"schema":2,"roles":{},"links":{}}', None),
@@ -159,8 +210,6 @@ def test_current_user_shortcut_icon_remains_a_working_shell_link(tmp_path, monke
     start.mkdir()
     link = desktop / "Codex.lnk"
     other = start / "Antigravity.lnk"
-    ico = tmp_path / "ChatGPT.ico"
-    Image.new("RGBA", (96, 96), (255, 0, 11, 255)).save(ico)
     monkeypatch.setattr(platform, "user_folders", lambda: (("desktop", desktop), ("start", start)))
     payload = r"""
     $shell = New-Object -ComObject WScript.Shell
@@ -199,16 +248,16 @@ def test_current_user_shortcut_icon_remains_a_working_shell_link(tmp_path, monke
     assert state.dispatch("preview", {"path": str(link)})["preview"].startswith("data:image/png;base64,")
     native = state.dispatch("list", {})
     assert [(row["path"], row["suggested"], row["managed"]) for row in native["items"]] == [(str(link), "chatgpt", False), (str(other), "gemini", False)]
-    state.dispatch("import", {"role": "chatgpt", "path": str(ico)})
     with pytest.raises(AppError, match="请确认"):
         state.dispatch("apply", {"items": [{"path": str(link), "role": "chatgpt"}]})
-    apply = state.dispatch("apply", {"confirm": True, "items": [{"path": str(link), "role": "chatgpt", "variant": "local"}]})
+    apply = state.dispatch("apply", {"confirm": True, "items": [{"path": str(link), "role": "chatgpt"}]})
     assert apply["items"][0]["ok"], apply
     after_shell = json.loads(run(read, link))
     assert after_shell.pop("Icon") != baseline_shell.pop("Icon")
     assert after_shell == baseline_shell
     image_path = Path(ShellLink(link.read_bytes()).icon_path)
-    assert image_path.read_bytes() == ico.read_bytes()
+    with Image.open(image_path, formats=["ICO"]) as icon:
+        assert icon.size == (256, 256)
     receipt = json.loads((tmp_path / "data/ShortcutIcons/state.json").read_text(encoding="utf-8"))["links"]
     assert len(receipt) == 1 and all(set(row) == {"originalHash", "originalIcon", "before", "after"} for row in receipt.values())
     restore = state.dispatch("restore", {"confirm": True, "items": [{"path": str(link)}, {"path": str(other)}]})
@@ -218,9 +267,9 @@ def test_current_user_shortcut_icon_remains_a_working_shell_link(tmp_path, monke
     bundled = tmp_path / "chatgpt.png"
     Image.new("RGBA", (256, 256), (0, 66, 255, 255)).save(bundled)
     monkeypatch.setattr(state, "_bundled_path", lambda role: bundled if role == "chatgpt" else None)
-    hd = state.dispatch("apply", {"confirm": True, "items": [{"path": str(link), "role": "chatgpt"}]})
+    hd = state.dispatch("apply", {"confirm": True, "items": [{"path": str(link), "role": "chatgpt", "variant": "hd"}]})
     assert hd["items"][0]["ok"]
-    assert Path(ShellLink(link.read_bytes()).icon_path).read_bytes() != ico.read_bytes()
+    assert Path(ShellLink(link.read_bytes()).icon_path) != image_path
     monkeypatch.setattr(platform, "user_folders", lambda: ())
     persisted = ShortcutIcons(tmp_path / "data").dispatch("list", {})["items"]
     assert len(persisted) == 1 and persisted[0]["path"].casefold() == str(link).casefold() and persisted[0]["managed"]

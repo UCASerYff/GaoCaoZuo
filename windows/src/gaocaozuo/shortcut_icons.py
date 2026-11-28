@@ -1,4 +1,4 @@
-"""Local mascot icon library and reversible icon-only shortcut changes."""
+"""Built-in mascot artwork and reversible icon-only shortcut changes."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from gaocaozuo.store import shortcut_icons_document, valid_shortcut_icons_state
 
 ROLE_NAMES = {"chatgpt": "ChatGPT", "claude": "Claude", "gemini": "Gemini", "grok": "Grok", "deepseek": "DeepSeek",
               "kimi": "Kimi", "glm": "GLM", "qwen": "Qwen"}
-ORIGINAL_ROLES = tuple(ROLE_NAMES)[:5]
 ROLE_MATCHES = {role: (role,) for role in ROLE_NAMES} | {
     "chatgpt": ("chatgpt", "codex"),
     "gemini": ("gemini", "antigravity"),
@@ -90,24 +89,16 @@ class ShortcutIcons:
         return shortcut_platform_win
 
     def dispatch(self, endpoint: str, payload: dict) -> dict:
-        platform = self._platform()
-        data = self._read_document()
-        if endpoint == "list":
-            return self.list(data, platform, payload.get("added", []))
-        if endpoint == "preview":
+        if endpoint in {"list", "preview"}:
+            platform = self._platform()
+            data = self._read_document()
+            if endpoint == "list":
+                return self.list(data, platform, payload.get("added", []))
             return self.preview(data, platform, payload.get("path"))
-        if endpoint == "import":
-            role = payload.get("role")
-            if role not in ROLE_NAMES:
-                raise AppError("请选择要导入的角色。", "invalid")
-            path = platform.source_path(payload.get("path", ""), {".ico"}, MAX_ICON)
-            return self._import(data, {role: _read(path, MAX_ICON)})
-        if endpoint == "originals":
-            return self._import_originals(data, platform, payload.get("path"))
         if endpoint in {"apply", "restore"}:
             if payload.get("confirm") is not True:
                 raise AppError("请确认要修改的快捷方式。", "confirmation")
-            return self._batch(data, platform, payload.get("items"), endpoint == "restore")
+            return self._batch(payload.get("items"), endpoint == "restore")
         raise AppError("没有这个换装动作。", "not-found")
 
     def _icon_file(self, digest: str) -> Path:
@@ -116,90 +107,36 @@ class ShortcutIcons:
     def _bundled_path(self, role: str) -> Path | None:
         return asset_dir() / "mascots" / (role + ".png") if role in ROLE_NAMES else None
 
-    def _existing_icon(self, data: dict, role: str) -> tuple[Path, bytes] | tuple[None, None]:
-        digest = data["roles"].get(role)
-        if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-            return None, None
-        path = self._icon_file(digest)
-        try:
-            content = _read(path, MAX_ICON)
-            if _digest(content) == digest:
-                return path, content
-        except (AppError, OSError):
-            pass
-        return None, None
-
-    def _roles(self, data: dict) -> list[dict]:
+    def _roles(self) -> list[dict]:
         roles = []
         for role, label in ROLE_NAMES.items():
-            local_preview = ""
-            _, content = self._existing_icon(data, role)
             bundled = self._bundled_path(role)
-            if content:
-                try:
-                    local_preview = _data_url(_ico_image(content))
-                except AppError:
-                    pass
             hd_preview = "/mascots/" + bundled.name if bundled and bundled.is_file() else ""
-            roles.append({"id": role, "label": label, "hdPreview": hd_preview, "localPreview": local_preview})
+            roles.append({"id": role, "label": label, "hdPreview": hd_preview})
         return roles
 
-    def _write_icon(self, content: bytes) -> tuple[Path, str]:
+    def _write_icon(self, content: bytes) -> Path:
         if len(content) > MAX_ICON:
             raise AppError("图标超过 8 MiB。", "invalid")
-        _ico_image(content)
         digest = _digest(content)
         path = self._icon_file(digest)
         if path.exists():
             if _digest(_read(path, MAX_ICON)) != digest:
-                raise AppError("已保存的角色图标已变化，请重新导入。", "changed")
+                raise AppError("已保存的角色图标已变化。", "changed")
         else:
             atomic_replace(path, content)
-        return path, digest
+        return path
 
-    def _role_path(self, data: dict, role: str, variant: str) -> Path:
-        local, _ = self._existing_icon(data, role)
-        if variant == "local" and local is not None:
-            return local
+    def _role_path(self, role: str) -> Path:
         bundled = self._bundled_path(role)
         if bundled is None or not bundled.is_file():
-            if local is not None:
-                return local
-            raise AppError("请先导入所选角色的本地图标。", "missing-icon")
+            raise AppError("缺少所选角色的内置高清图标。", "missing-icon")
         with Image.open(bundled, formats=["PNG"]) as source:
             icon = source.convert("RGBA")
             icon.thumbnail((256, 256), Image.Resampling.LANCZOS)
             output = io.BytesIO()
             icon.save(output, format="ICO", sizes=[(size, size) for size in (16, 24, 32, 48, 64, 128, 256)])
-        return self._write_icon(output.getvalue())[0]
-
-    def _import(self, data: dict, entries: dict[str, bytes]) -> dict:
-        for content in entries.values():
-            _ico_image(content)
-        for role, content in entries.items():
-            _, data["roles"][role] = self._write_icon(content)
-        self.document.replace(data)
-        return {"roles": self._roles(data), "imported": list(entries)}
-
-    def _import_originals(self, data: dict, platform, value) -> dict:
-        path = platform.local_path(value)
-        if path.suffix.casefold() == ".exe" or (path / "AI-Mascot-Icons.exe").is_file():
-            from gaocaozuo.mascot_original_pack import load_v1_icons
-
-            entries = {role: content for role, content in load_v1_icons(path).items() if role in ORIGINAL_ROLES}
-        elif path.is_dir():
-            entries = {}
-            for role in ORIGINAL_ROLES:
-                for directory in (path, path / "assets" / "icons", path / "icons"):
-                    file = directory / (ROLE_NAMES[role] + ".ico")
-                    if file.is_file():
-                        entries[role] = _read(platform.source_path(str(file), {".ico"}, MAX_ICON), MAX_ICON)
-                        break
-        else:
-            raise AppError("请选择原版程序或含角色 ICO 的本机目录。", "invalid")
-        if not entries:
-            raise AppError("没有找到原版的五款角色图标。", "missing-icon")
-        return self._import(data, entries)
+        return self._write_icon(output.getvalue())
 
     @staticmethod
     def _read_link(platform, value) -> tuple[Path, bytes, ShellLink]:
@@ -255,7 +192,7 @@ class ShortcutIcons:
                         add(str(Path(directory) / name), source)
                 if len(rows) >= MAX_LIST:
                     break
-        return {"items": list(rows.values()), "roles": self._roles(data), "skipped": skipped, "limited": len(rows) >= MAX_LIST}
+        return {"items": list(rows.values()), "roles": self._roles(), "skipped": skipped, "limited": len(rows) >= MAX_LIST}
 
     @staticmethod
     def _regular_directory(path: Path) -> bool:
@@ -285,14 +222,22 @@ class ShortcutIcons:
                 pass
         return {"preview": _data_url(image)}
 
-    def _batch(self, data: dict, platform, items, restore: bool) -> dict:
+    def _batch(self, items, restore: bool) -> dict:
         if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH or not all(isinstance(item, dict) for item in items):
             raise AppError("请选择 1 至 100 个快捷方式。", "invalid")
+        platform = data = None
         result = []
         role_files = {}
         seen = set()
         for item in items:
             value = item.get("path", "")
+            role = item.get("role")
+            if not restore and (not isinstance(role, str) or role not in ROLE_NAMES or item.get("variant", "hd") != "hd"):
+                result.append({"path": value, "ok": False, "error": "请为快捷方式选择角色。"})
+                continue
+            if data is None:
+                platform = self._platform()
+                data = self._read_document()
             try:
                 path, before, link = self._read_link(platform, value)
                 key = _key(path)
@@ -302,14 +247,9 @@ class ShortcutIcons:
                 if restore:
                     self._restore(data, platform, path, before, link)
                 else:
-                    role = item.get("role")
-                    variant = item.get("variant", "hd")
-                    if role not in ROLE_NAMES or variant not in {"hd", "local"}:
-                        raise AppError("请为快捷方式选择角色。", "invalid")
-                    choice = (role, variant)
-                    if choice not in role_files:
-                        role_files[choice] = self._role_path(data, role, variant)
-                    self._apply(data, platform, path, before, link, role_files[choice])
+                    if role not in role_files:
+                        role_files[role] = self._role_path(role)
+                    self._apply(data, platform, path, before, link, role_files[role])
                 result.append({"path": str(path), "ok": True})
             except (AppError, OSError, ValueError, TypeError) as exc:
                 error = exc.message if isinstance(exc, AppError) else "无法读取或修改此快捷方式。"

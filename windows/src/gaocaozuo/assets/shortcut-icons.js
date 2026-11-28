@@ -3,11 +3,10 @@
 const iconDress = {
   items: null, roles: [], selected: new Set(), assignments: new Map(), added: [],
   search: "", source: "all", activeRole: "", loading: false, failed: false,
-  skipped: 0, limited: false, preview: null, result: [], variant: "hd",
+  skipped: 0, limited: false, preview: null, result: [],
 };
 const iconPlaces = {desktop: "桌面", start: "开始菜单", added: "手动加入"};
 const iconRequest = (action, data = {}) => api(`/api/shortcut-icons/${action}`, data);
-const mascotPreview = role => iconDress.variant === "local" ? role.localPreview || role.hdPreview : role.hdPreview || role.localPreview;
 
 async function refreshIconDress() {
   if (iconDress.loading) return;
@@ -35,23 +34,14 @@ function iconDressPage() {
     queueMicrotask(() => refreshIconDress().catch(report));
   }
   const writable = state.shortcutIconsWritable;
-  const imports = box("row icon-imports",
-    button("从原版程序导入…", () => importIconOriginals("original-pack"), {glyph: "inbox", disabled: !writable}),
-    button("从 ICO 目录导入…", () => importIconOriginals("folder"), {cls: "plain", glyph: "folder", disabled: !writable}));
   const gallery = box("icon-grid", ...iconDress.roles.map(role => {
     const chosen = iconDress.activeRole === role.id;
-    const preview = mascotPreview(role);
-    const card = button("", () => assignMascot(role.id), {label: role.label, cls: "mascot-card", disabled: !preview});
+    const card = button("", () => assignMascot(role.id), {label: role.label, cls: "mascot-card", disabled: !role.hdPreview});
     card.setAttribute("aria-pressed", String(chosen));
-    card.append(iconThumbnail(preview, "mascot-image"), el("strong", role.label, "", true));
-    return box("mascot-entry", card,
-      button("导入 ICO…", () => importSingleMascot(role.id), {cls: "plain mascot-import", disabled: !writable}));
+    card.append(iconThumbnail(role.hdPreview, "mascot-image"), el("strong", role.label, "", true));
+    return card;
   }));
-  const artwork = select([["hd", "优先使用高清图标"], ["local", "优先使用本地图标"]], iconDress.variant);
-  artwork.setAttribute("aria-label", tr("角色图标版本"));
-  artwork.addEventListener("change", () => { iconDress.variant = artwork.value; render(); });
-  const galleryPanel = panel("", box("between", el("h2", "角色图标"), box("row icon-imports", artwork, imports)),
-    note("选择角色后可套用到已选快捷方式。原版五款可从本机的 AI Mascot Icons v1.0.0 导入。"), gallery);
+  const galleryPanel = panel("角色图标", note("选择一款内置图标，应用到选中的快捷方式。"), gallery);
 
   const search = input(iconDress.search, {placeholder: "搜索快捷方式"});
   search.setAttribute("aria-label", tr("搜索快捷方式"));
@@ -129,7 +119,7 @@ function assignMascot(role) {
 }
 
 function matchMascots(redraw) {
-  const enabled = new Set(iconDress.roles.filter(mascotPreview).map(role => role.id));
+  const enabled = new Set(iconDress.roles.filter(role => role.hdPreview).map(role => role.id));
   const targets = iconDress.selected.size ? selectedShortcuts() : visibleShortcuts().filter(item => enabled.has(item.suggested)).slice(0, 100);
   for (const item of targets) {
     if (!enabled.has(item.suggested)) continue;
@@ -151,7 +141,7 @@ function shortcutRow(item, redraw) {
     current?.focus({preventScroll: true});
   });
   check.dataset.path = item.path;
-  const roles = [["", "选择角色"], ...iconDress.roles.filter(mascotPreview).map(role => [role.id, role.label])];
+  const roles = [["", "选择角色"], ...iconDress.roles.filter(role => role.hdPreview).map(role => [role.id, role.label])];
   const chosen = select(roles, iconDress.assignments.get(item.path) || "");
   chosen.setAttribute("aria-label", tr("选择角色") + " " + item.name);
   chosen.addEventListener("change", () => {
@@ -208,28 +198,9 @@ async function addShortcutPaths(paths) {
   await refreshIconDress();
 }
 
-async function importSingleMascot(role) {
-  const {paths} = await iconRequest("pick", {kind: "ico"});
-  if (!paths.length) return;
-  const result = await iconRequest("import", {role, path: paths[0]});
-  iconDress.roles = result.roles;
-  iconDress.variant = "local";
-  render();
-}
-
-async function importIconOriginals(kind) {
-  const {paths} = await iconRequest("pick", {kind});
-  if (!paths.length) return;
-  const result = await iconRequest("originals", {path: paths[0]});
-  iconDress.roles = result.roles;
-  iconDress.variant = "local";
-  render();
-}
-
 function reviewShortcutChanges(restore) {
   const roles = new Map(iconDress.roles.map(role => [role.id, role.label]));
   const items = selectedShortcuts().filter(item => restore ? item.managed : roles.has(iconDress.assignments.get(item.path)));
-  const variant = iconDress.variant;
   const title = restore ? "恢复原图标" : "应用角色图标";
   const entries = el("ul", "", "icon-review");
   for (const item of items) {
@@ -240,7 +211,7 @@ function reviewShortcutChanges(restore) {
   }
   const current = formDialog(title, [entries], async () => {
     const result = await iconRequest(restore ? "restore" : "apply", {confirm: true,
-      items: items.map(item => ({path: item.path, ...(!restore && {role: iconDress.assignments.get(item.path), variant})}))});
+      items: items.map(item => ({path: item.path, ...(!restore && {role: iconDress.assignments.get(item.path)})}))});
     iconDress.result = result.items;
     iconDress.preview = null;
     for (const item of result.items) if (item.ok) iconDress.selected.delete(item.path);

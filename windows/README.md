@@ -1,6 +1,6 @@
 # 搞操作 1.18 Windows x64
 
-运行 `GaoCaoZuo-Windows-1.18-build5-x64-Setup.exe`，从开始菜单打开搞操作。本次 Windows 构建为 `1.18+5`。安装范围是当前 Windows 用户，支持从 `1.18+4`、`1.18+3`、`1.18+2`、`1.18+1` 和 `1.17+8` 原位升级。工作台用本机 Microsoft Edge 或 Google Chrome 的独立窗口呈现，使用单独的临时浏览器资料目录。程序和资料服务只监听 `127.0.0.1`。
+运行 `GaoCaoZuo-Windows-1.18-build6-x64-Setup.exe`，从开始菜单打开搞操作。本次 Windows 构建为 `1.18+6`。安装范围是当前 Windows 用户，支持从 `1.18+5`、`1.18+4`、`1.18+3`、`1.18+2`、`1.18+1` 和 `1.17+8` 原位升级。工作台用本机 Microsoft Edge 或 Google Chrome 的独立窗口呈现，使用单独的临时浏览器资料目录。程序和资料服务只监听 `127.0.0.1`。
 
 开始菜单快捷方式和工作台使用同一个 Windows 应用标识。安装程序、快捷方式、运行窗口和通知区域共用保留原书法与灰色的 Windows 圆角底板。桌面图标在 100%、125%、150%、175%、200% 分别提供 48、60、72、84、96 像素原生帧。旧版手动固定项可能保留旧标识或缓存，可在升级后从新版开始菜单条目重新固定。
 
@@ -36,7 +36,7 @@ Windows 资料沿用 `%APPDATA%\GaoSeries\GaoCaoZuo`，安装与卸载均保留�
 
 在「桌面与窗口 → 图标换装」选中需要修改的快捷方式，再点击角色卡片或为每行选择角色。确认列表后应用。选择已换装的快捷方式可恢复原图标。换装仅修改 `.lnk` 的图标位置、索引及图标专用字段，恢复时会核对快捷方式的完整指纹。其他程序已修改的快捷方式会跳过。记录只包含恢复图标所需的字段和指纹。
 
-图库包含 ChatGPT、Claude、Gemini、Grok、DeepSeek、Kimi、GLM 和 Qwen 八款高清角色。可选择本机的 `AI-Mascot-Icons.exe` v1.0.0 或其解压目录导入原有五款 ICO，也可为单一角色选择自己的 ICO。导入后可在「优先使用本地图标」和「优先使用高清图标」间切换。原版 ICO 留在本机资料目录。 [原项目](https://github.com/Eclipse017/AI-Mascot-Icons) · [原版素材说明](https://github.com/Eclipse017/AI-Mascot-Icons/blob/v1.0.0/ASSETS.md) · [Windows Shell Link 格式](https://learn.microsoft.com/openspecs/windows_protocols/ms-shllink/)
+换装图库使用随应用提供的 ChatGPT、Claude、Gemini、Grok、DeepSeek、Kimi、GLM 和 Qwen 八款高清角色。此前已换装的快捷方式可以恢复原图标，也可以重新选择图库中的角色。既有快捷方式引用的图标文件仍可读取。 [Windows Shell Link 格式](https://learn.microsoft.com/openspecs/windows_protocols/ms-shllink/)
 
 ## `ocr.files` 交接
 
